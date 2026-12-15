@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FloatDeck</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body class="mode-bubble">
+    <!-- Collapsed Floating Mini Icon -->
+    <div id="bubble-view" class="bubble-shell" title="Click to open FloatDeck • Drag to float around">
+      <div class="bubble-orb" id="bubble-orb">
+        <svg viewBox="0 0 24 24" class="bubble-logo" fill="none" stroke="currentColor" stroke-width="2">
+          <rect x="3" y="4" width="12" height="10" rx="2.5"></rect>
+          <rect x="9" y="10" width="12" height="10" rx="2.5" fill="rgba(56,189,248,0.28)"></rect>
+        </svg>
+        <span id="bubble-badge" class="bubble-badge hidden">0</span>
+      </div>
+    </div>
+
+    <!-- Expanded Workspace HUD -->
+    <div id="hud-view" class="hud-shell hidden">
+      <header class="hud-header" data-tauri-drag-region>
+        <div class="brand" data-tauri-drag-region>
+          <span class="brand-dot"></span>
+          <span class="brand-name" data-tauri-drag-region>FloatDeck</span>
+          <span class="brand-sub" data-tauri-drag-region>Alt+Shift+Space</span>
+        </div>
+        <div class="header-actions">
+          <button id="btn-snap-hub" class="icon-btn" title="Snap bubble to corner">◹</button>
+          <button id="btn-collapse" class="icon-btn primary-pill" title="Hide to floating mini icon">● Mini</button>
+        </div>
+      </header>
+
+      <nav class="tab-bar">
+        <button class="tab-btn active" data-tab="active">Active <span id="count-active" class="pill-count">0</span></button>
+        <button class="tab-btn" data-tab="launch">Launch</button>
+        <button class="tab-btn" data-tab="shots">Shots <span id="count-shots" class="pill-count">0</span></button>
+      </nav>
+
+      <div id="toast-bar" class="toast hidden"></div>
+
+      <!-- TAB 1: ACTIVE MANAGED WINDOWS -->
+      <section id="tab-active" class="tab-panel active">
+        <div class="attach-bar">
+          <select id="open-windows-select" class="select-input">
+            <option value="">Attach an open desktop window...</option>
+          </select>
+          <button id="btn-refresh-open" class="icon-btn" title="Refresh open desktop windows">↻</button>
+          <button id="btn-attach-selected" class="btn-accent">Attach</button>
+        </div>
+
+        <div id="hidden-chips" class="hidden-chips hidden"></div>
+        <div id="managed-list" class="card-list"></div>
+      </section>
+
+      <!-- TAB 2: APP LAUNCHER -->
+      <section id="tab-launch" class="tab-panel">
+        <div class="search-row">
+          <input id="launch-search" class="text-input" type="search" placeholder="Search apps, web tools, Start Menu..." />
+          <button id="btn-toggle-custom" class="btn-secondary">+ Add</button>
+        </div>
+
+        <form id="custom-form" class="custom-form hidden">
+          <div class="form-grid">
+            <input id="custom-name" class="text-input" type="text" placeholder="Display name (e.g. Local API)" required />
+            <select id="custom-kind" class="select-input">
+              <option value="web_view">Web App (Floating WebView)</option>
+              <option value="native_app">Native App (.exe / command)</option>
+            </select>
+            <input id="custom-target" class="text-input span-2" type="text" placeholder="https://... or C:\Path\app.exe or wt.exe" required />
+            <select id="custom-priority" class="select-input">
+              <option value="pinned">Default: Pinned (Top)</option>
+              <option value="high">Default: High Priority (P1)</option>
+              <option value="normal">Default: Normal</option>
+            </select>
+            <button type="submit" class="btn-accent">Save Pin</button>
+          </div>
+        </form>
+
+        <div id="launcher-categories" class="cat-chips"></div>
+        <div id="launcher-list" class="launcher-grid"></div>
+      </section>
+
+      <!-- TAB 3: PER-WINDOW SCREENSHOTS -->
+      <section id="tab-shots" class="tab-panel">
+        <div class="shots-toolbar">
+          <span class="muted">Per-window isolated PNG captures (Alt+Shift+S)</span>
+          <button id="btn-open-shots-dir" class="btn-secondary">📂 Folder</button>
+        </div>
+        <div id="shots-list" class="shots-grid"></div>
+      </section>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

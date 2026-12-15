@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Focus Timer</title>
+    <style>
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        height: 100%;
+        background: #0b1120;
+        color: #f8fafc;
+        font-family: "Segoe UI", system-ui, sans-serif;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .wrap { text-align: center; width: 100%; padding: 18px; }
+      .clock { font-size: 46px; font-weight: 700; letter-spacing: 2px; color: #38bdf8; margin: 12px 0; }
+      .row { display: flex; gap: 8px; justify-content: center; margin-top: 10px; flex-wrap: wrap; }
+      button {
+        border: 1px solid #334155;
+        background: #1e293b;
+        color: #e2e8f0;
+        border-radius: 8px;
+        padding: 7px 14px;
+        cursor: pointer;
+        font-weight: 600;
+      }
+      button.primary { background: #0284c7; border-color: #38bdf8; }
+      .label { font-size: 12px; color: #94a3b8; text-transform: uppercase; letter-spacing: 1px; }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <div class="label" id="mode-label">Focus Sprint • 25 min</div>
+      <div class="clock" id="clock">25:00</div>
+      <div class="row">
+        <button class="primary" id="toggle">Start</button>
+        <button id="reset">Reset</button>
+      </div>
+      <div class="row">
+        <button data-min="25">25m</button>
+        <button data-min="15">15m</button>
+        <button data-min="5">5m</button>
+      </div>
+    </div>
+    <script>
+      let totalSec = 25 * 60;
+      let remaining = totalSec;
+      let timer = null;
+      const clock = document.getElementById("clock");
+      const toggle = document.getElementById("toggle");
+      const label = document.getElementById("mode-label");
+      const render = () => {
+        const m = String(Math.floor(remaining / 60)).padStart(2, "0");
+        const s = String(remaining % 60).padStart(2, "0");
+        clock.textContent = `${m}:${s}`;
+      };
+      toggle.addEventListener("click", () => {
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+          toggle.textContent = "Start";
+        } else {
+          timer = setInterval(() => {
+            if (remaining > 0) { remaining--; render(); }
+            else { clearInterval(timer); timer = null; toggle.textContent = "Done!"; }
+          }, 1000);
+          toggle.textContent = "Pause";
+        }
+      });
+      document.getElementById("reset").addEventListener("click", () => {
+        clearInterval(timer); timer = null; remaining = totalSec; toggle.textContent = "Start"; render();
+      });
+      document.querySelectorAll("[data-min]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          clearInterval(timer); timer = null;
+          const mins = Number(btn.dataset.min);
+          totalSec = mins * 60; remaining = totalSec;
+          label.textContent = `Focus Sprint • ${mins} min`;
+          toggle.textContent = "Start";
+          render();
+        });
+      });
+      render();
+    </script>
+  </body>
+</html>

@@ -1,0 +1,4 @@
+# GNU windres (MinGW) splits `--include-dir` paths containing spaces (e.g. "THIRED SEM").
+# Storing Cargo's build target directory in a space-free path keeps `cargo` and `tauri build` working cleanly.
+[build]
+target-dir = "C:\\Users\\HASITHA\\.cargo\\targets\\floatdeck"
