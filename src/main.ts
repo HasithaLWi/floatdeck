@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 
+type HubTab = "active" | "launch" | "shots";
 type PriorityTier = "normal" | "pinned" | "high";
 type WindowKind = "native" | "web" | "sticky_shot";
 type LaunchTargetKind = "native_app" | "web_view" | "built_in_tool";
@@ -59,22 +60,44 @@ interface ScreenshotRecord {
   previewDataUrl: string;
 }
 
+interface ShortcutStatus {
+  combo: string;
+  action: string;
+  registered: boolean;
+}
+
+interface AppInfo {
+  version: string;
+  author: string;
+  team: string;
+  githubUrl: string;
+  shortcuts: ShortcutStatus[];
+}
+
+interface QuitImpact {
+  hiddenCount: number;
+  ghostCount: number;
+}
+
 const currentWin = getCurrentWebviewWindow();
 
 let isExpanded = false;
-let activeTab: "active" | "launch" | "shots" = "active";
 let selectedCategory = "All";
 let searchQuery = "";
+let githubUrl = "https://github.com/HasithaLWi/floatdeck";
 
 let managedWindows: ManagedWindow[] = [];
 let openDesktopWindows: OpenDesktopWindow[] = [];
 let launcherItems: LauncherItem[] = [];
 let screenshots: ScreenshotRecord[] = [];
+let detachedTabs = new Set<HubTab>();
 
 const bubbleView = document.getElementById("bubble-view")!;
 const hudView = document.getElementById("hud-view")!;
 const bubbleBadge = document.getElementById("bubble-badge")!;
 const toastBar = document.getElementById("toast-bar")!;
+const quitConfirmEl = document.getElementById("quit-confirm")!;
+const quitConfirmTextEl = document.getElementById("quit-confirm-text")!;
 const managedListEl = document.getElementById("managed-list")!;
 const hiddenChipsEl = document.getElementById("hidden-chips")!;
 const openSelectEl = document.getElementById("open-windows-select") as HTMLSelectElement;
@@ -83,6 +106,10 @@ const launcherCatsEl = document.getElementById("launcher-categories")!;
 const shotsListEl = document.getElementById("shots-list")!;
 const countActiveEl = document.getElementById("count-active")!;
 const countShotsEl = document.getElementById("count-shots")!;
+const brandVersionEl = document.getElementById("brand-version")!;
+const footerCreditsEl = document.getElementById("footer-credits")!;
+const footerGithubEl = document.getElementById("footer-github")!;
+const shortcutWarnEl = document.getElementById("shortcut-warn")!;
 
 let toastTimer: number | null = null;
 
@@ -104,12 +131,24 @@ function showToast(message: string, isError = false) {
   }, 3400);
 }
 
+function switchTab(target: HubTab) {
+  document
+    .querySelectorAll<HTMLButtonElement>(".tab-btn")
+    .forEach((b) => b.classList.toggle("active", b.dataset.tab === target));
+  document
+    .querySelectorAll(".tab-panel")
+    .forEach((p) => p.classList.toggle("active", p.id === `tab-${target}`));
+  if (target === "shots") void refreshScreenshots();
+  if (target === "active") void Promise.all([refreshManaged(), refreshOpenDesktop()]);
+}
+
 function applyHubModeVisual(expanded: boolean) {
   isExpanded = expanded;
   document.body.classList.toggle("mode-hud", expanded);
   document.body.classList.toggle("mode-bubble", !expanded);
   bubbleView.classList.toggle("hidden", expanded);
   hudView.classList.toggle("hidden", !expanded);
+  if (!expanded) quitConfirmEl.classList.add("hidden");
 }
 
 async function setExpanded(expanded: boolean) {
@@ -117,7 +156,13 @@ async function setExpanded(expanded: boolean) {
     await invoke<boolean>("set_hub_expanded", { expanded });
     applyHubModeVisual(expanded);
     if (expanded) {
-      await Promise.all([refreshManaged(), refreshOpenDesktop(), refreshLauncher()]);
+      await Promise.all([
+        refreshManaged(),
+        refreshOpenDesktop(),
+        refreshLauncher(),
+        refreshScreenshots(),
+        refreshTabIcons(),
+      ]);
     }
   } catch (err) {
     showToast(String(err), true);
@@ -129,6 +174,45 @@ function updateBubbleBadge() {
   const total = hiddenCount > 0 ? hiddenCount : managedWindows.length;
   bubbleBadge.textContent = String(total);
   bubbleBadge.classList.toggle("hidden", total === 0);
+}
+
+async function refreshAppInfo() {
+  try {
+    const info = await invoke<AppInfo>("get_app_info");
+    githubUrl = info.githubUrl;
+    brandVersionEl.textContent = `v${info.version}`;
+    footerCreditsEl.textContent = `${info.author} · ${info.team}`;
+    footerGithubEl.textContent = info.githubUrl.replace(/^https?:\/\//, "");
+    footerGithubEl.title = `Click to copy ${info.githubUrl}`;
+
+    const failed = info.shortcuts.filter((s) => !s.registered);
+    if (failed.length > 0) {
+      shortcutWarnEl.classList.remove("hidden");
+      shortcutWarnEl.title = `In use by another app: ${failed.map((f) => f.combo).join(", ")}`;
+    } else {
+      shortcutWarnEl.classList.add("hidden");
+    }
+  } catch (err) {
+    showToast(String(err), true);
+  }
+}
+
+async function refreshTabIcons() {
+  try {
+    const tabs = await invoke<HubTab[]>("list_tab_float_icons");
+    detachedTabs = new Set(tabs);
+    document.querySelectorAll<HTMLButtonElement>("[data-float-tab]").forEach((btn) => {
+      const tab = btn.dataset.floatTab as HubTab;
+      const isDetached = detachedTabs.has(tab);
+      btn.classList.toggle("detached", isDetached);
+      btn.textContent = isDetached ? "●" : "↗";
+      btn.title = isDetached
+        ? `Dock ${tab} floating icon back`
+        : `Pop out separate floating icon for ${tab} tab`;
+    });
+  } catch (err) {
+    showToast(String(err), true);
+  }
 }
 
 async function refreshManaged() {
@@ -229,7 +313,8 @@ function renderManagedWindows() {
             <button class="mini-btn" data-action="focus" title="Bring to front">Focus</button>
             <button class="mini-btn" data-action="snap-shot" title="Take separate screenshot of this window">📷</button>
             <button class="mini-btn ${w.hiddenToBubble ? "active" : ""}" data-action="toggle-hide" title="Hide into floating bubble / Restore">${w.hiddenToBubble ? "Show" : "Hide"}</button>
-            <button class="mini-btn danger" data-action="close" title="Close window">×</button>
+            <button class="mini-btn" data-action="detach" title="Stop tracking without closing the app">Detach</button>
+            <button class="mini-btn danger" data-action="close" title="Close the actual app window">×</button>
           </div>
         </div>
 
@@ -379,16 +464,66 @@ function bindEvents() {
     }
   });
 
+  document.getElementById("btn-quit")?.addEventListener("click", async () => {
+    try {
+      const impact = await invoke<QuitImpact>("get_quit_impact");
+      const total = impact.hiddenCount + impact.ghostCount;
+      if (total > 0) {
+        const parts: string[] = [];
+        if (impact.hiddenCount > 0) parts.push(`${impact.hiddenCount} hidden`);
+        if (impact.ghostCount > 0) parts.push(`${impact.ghostCount} ghost`);
+        quitConfirmTextEl.textContent = `Restore ${parts.join(" & ")} window(s) and quit?`;
+        quitConfirmEl.classList.remove("hidden");
+      } else {
+        await invoke("quit_floatdeck");
+      }
+    } catch (err) {
+      showToast(String(err), true);
+    }
+  });
+
+  document.getElementById("btn-quit-cancel")?.addEventListener("click", () => {
+    quitConfirmEl.classList.add("hidden");
+  });
+
+  document.getElementById("btn-quit-confirm")?.addEventListener("click", () => {
+    void invoke("quit_floatdeck");
+  });
+
+  document.getElementById("btn-panic-restore")?.addEventListener("click", () => {
+    void invoke("panic_restore_windows");
+  });
+
+  footerGithubEl.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(githubUrl);
+      showToast(`Copied ${githubUrl}`);
+    } catch {
+      showToast(githubUrl);
+    }
+  });
+
   document.querySelectorAll<HTMLButtonElement>(".tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const target = btn.dataset.tab as "active" | "launch" | "shots";
-      activeTab = target;
-      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b === btn));
-      document
-        .querySelectorAll(".tab-panel")
-        .forEach((p) => p.classList.toggle("active", p.id === `tab-${activeTab}`));
-      if (target === "shots") void refreshScreenshots();
-      if (target === "active") void Promise.all([refreshManaged(), refreshOpenDesktop()]);
+      switchTab(btn.dataset.tab as HubTab);
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-float-tab]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const tab = btn.dataset.floatTab as HubTab;
+      try {
+        if (detachedTabs.has(tab)) {
+          await invoke("remove_tab_float_icon", { tab });
+          showToast(`Docked ${tab} icon back`);
+        } else {
+          await invoke("spawn_tab_float_icon", { tab });
+          showToast(`Floated separate ${tab} icon`);
+        }
+        await refreshTabIcons();
+      } catch (err) {
+        showToast(String(err), true);
+      }
     });
   });
 
@@ -468,6 +603,10 @@ function bindEvents() {
         const shot = await invoke<ScreenshotRecord>("capture_window_screenshot", { id });
         await refreshScreenshots();
         showToast(`Captured ${shot.fileName} (${shot.width}×${shot.height})`);
+      } else if (action === "detach") {
+        await invoke("untrack_or_close_window", { id, closeApp: false });
+        await Promise.all([refreshManaged(), refreshOpenDesktop()]);
+        showToast(`Detached "${win.title}" (app kept running)`);
       } else if (action === "close") {
         await invoke("untrack_or_close_window", { id, closeApp: true });
         await Promise.all([refreshManaged(), refreshOpenDesktop()]);
@@ -595,7 +734,11 @@ function bindEvents() {
 
   window.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && isExpanded) {
-      void setExpanded(false);
+      if (!quitConfirmEl.classList.contains("hidden")) {
+        quitConfirmEl.classList.add("hidden");
+      } else {
+        void setExpanded(false);
+      }
     }
   });
 }
@@ -613,19 +756,41 @@ async function init() {
     void refreshLauncher();
   });
 
+  await listen("floatdeck://screenshots-updated", () => {
+    void refreshScreenshots();
+  });
+
+  await listen("floatdeck://tab-icons-updated", () => {
+    void refreshTabIcons();
+  });
+
   await listen<ScreenshotRecord>("floatdeck://screenshot-taken", (event) => {
     void refreshScreenshots();
     showToast(`Captured ${event.payload.windowTitle}`);
   });
 
+  await listen<string>("floatdeck://toast", (event) => {
+    showToast(event.payload);
+  });
+
+  await listen<HubTab>("floatdeck://open-tab", (event) => {
+    switchTab(event.payload);
+  });
+
   await listen<boolean>("floatdeck://hub-mode", (event) => {
     applyHubModeVisual(event.payload);
     if (event.payload) {
-      void Promise.all([refreshManaged(), refreshOpenDesktop(), refreshLauncher()]);
+      void Promise.all([
+        refreshManaged(),
+        refreshOpenDesktop(),
+        refreshLauncher(),
+        refreshScreenshots(),
+        refreshTabIcons(),
+      ]);
     }
   });
 
-  await refreshManaged();
+  await Promise.all([refreshAppInfo(), refreshManaged(), refreshTabIcons()]);
 }
 
 void init();

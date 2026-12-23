@@ -1,11 +1,13 @@
 use crate::launcher;
 use crate::models;
+use crate::persistence;
 use crate::screenshot;
 use crate::win32;
 
 use models::{
-    LaunchTargetKind, LauncherItem, ManagedWindow, NewCustomItemRequest, OpenDesktopWindow,
-    PriorityTier, ScreenshotRecord, SnapPreset, SnapshotPinRequest, WindowKind,
+    AppInfo, HubTab, LaunchTargetKind, LauncherItem, ManagedWindow, NewCustomItemRequest,
+    OpenDesktopWindow, PriorityTier, QuitImpact, SavedTabIcon, ScreenshotRecord, ShortcutStatus,
+    SnapPreset, SnapshotPinRequest, TabFloatIconPayload, WindowKind, WorkspaceState,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -19,16 +21,26 @@ use tauri::{
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use win32::WinHookEvent;
 
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const APP_AUTHOR: &str = "HasithWLi";
+const APP_TEAM: &str = "Team Zentynova";
+const APP_GITHUB_URL: &str = "https://github.com/HasithaLWi/floatdeck";
+
 struct AppState {
     managed: HashMap<String, ManagedWindow>,
     custom_items: Vec<LauncherItem>,
     start_menu_items: Vec<LauncherItem>,
     screenshots: Vec<ScreenshotRecord>,
     sticky_payloads: HashMap<String, SnapshotPinRequest>,
+    tab_icon_hwnds: HashMap<HubTab, isize>,
+    shortcuts: Vec<ShortcutStatus>,
+    workspace: WorkspaceState,
     next_seq: u64,
     hub_expanded: bool,
+    shutting_down: bool,
     screenshots_dir: PathBuf,
     custom_items_path: PathBuf,
+    workspace_path: PathBuf,
 }
 
 type SharedState = Arc<Mutex<AppState>>;
@@ -45,14 +57,69 @@ fn get_window_hwnd(win: &tauri::WebviewWindow) -> Option<isize> {
     }
 }
 
-fn get_hub_hwnd(app: &AppHandle) -> Option<isize> {
-    app.get_webview_window("main")
-        .and_then(|w| get_window_hwnd(&w))
+fn get_overlay_hwnds(app: &AppHandle, state: &SharedState) -> Vec<isize> {
+    let mut overlays = Vec::new();
+    {
+        let guard = state.lock().unwrap();
+        for &hwnd in guard.tab_icon_hwnds.values() {
+            if hwnd != 0 {
+                overlays.push(hwnd);
+            }
+        }
+    }
+    if let Some(hub) = app.get_webview_window("main").and_then(|w| get_window_hwnd(&w)) {
+        overlays.push(hub);
+    }
+    overlays
 }
 
 fn next_id(state: &mut AppState, prefix: &str) -> String {
     state.next_seq += 1;
     format!("{prefix}-{}", state.next_seq)
+}
+
+fn emit_state_changed(app: &AppHandle) {
+    let _ = app.emit("floatdeck://state-updated", ());
+}
+
+fn emit_tab_icons_updated(app: &AppHandle) {
+    let _ = app.emit("floatdeck://tab-icons-updated", ());
+}
+
+fn persist_workspace_locked(guard: &AppState) {
+    let _ = persistence::save_workspace_state(&guard.workspace_path, &guard.workspace);
+}
+
+fn snapshot_overlay_positions_and_save(app: &AppHandle, state: &SharedState) {
+    let hub_pos = app
+        .get_webview_window("main")
+        .and_then(|w| w.outer_position().ok());
+
+    let tabs: Vec<HubTab> = {
+        let guard = state.lock().unwrap();
+        guard.tab_icon_hwnds.keys().copied().collect()
+    };
+
+    let mut tab_icons = Vec::new();
+    for tab in tabs {
+        let label = tab.window_label();
+        let pos = app
+            .get_webview_window(&label)
+            .and_then(|w| w.outer_position().ok());
+        tab_icons.push(SavedTabIcon {
+            tab,
+            x: pos.map(|p| p.x),
+            y: pos.map(|p| p.y),
+        });
+    }
+
+    let mut guard = state.lock().unwrap();
+    if let Some(p) = hub_pos {
+        guard.workspace.hub_x = Some(p.x);
+        guard.workspace.hub_y = Some(p.y);
+    }
+    guard.workspace.tab_icons = tab_icons;
+    persist_workspace_locked(&guard);
 }
 
 fn reconcile_and_sort_managed(app: &AppHandle, state: &SharedState) -> Vec<ManagedWindow> {
@@ -92,12 +159,9 @@ fn reconcile_and_sort_managed(app: &AppHandle, state: &SharedState) -> Vec<Manag
         vals
     };
 
-    win32::enforce_priority_stack(get_hub_hwnd(app), &stack_pairs);
+    let overlays = get_overlay_hwnds(app, state);
+    win32::enforce_priority_stack(&overlays, &stack_pairs);
     list
-}
-
-fn emit_state_changed(app: &AppHandle) {
-    let _ = app.emit("floatdeck://state-updated", ());
 }
 
 fn restore_all_on_exit(state: &SharedState) {
@@ -117,13 +181,104 @@ fn restore_all_on_exit(state: &SharedState) {
     }
 }
 
+fn panic_restore_all(app: &AppHandle, state: &SharedState) {
+    let web_labels: Vec<(String, bool, bool)> = {
+        let mut guard = state.lock().unwrap();
+        let mut labels = Vec::new();
+        for w in guard.managed.values_mut() {
+            match w.kind {
+                WindowKind::Native => {
+                    if win32::is_valid_window(w.hwnd) {
+                        if w.click_through {
+                            let _ = win32::set_window_click_through(w.hwnd, false, 255);
+                        }
+                        if w.opacity < 255 {
+                            let _ = win32::set_window_opacity(w.hwnd, 255);
+                        }
+                        if w.hidden_to_bubble {
+                            let _ = win32::set_window_hidden(w.hwnd, false);
+                        }
+                    }
+                }
+                WindowKind::Web | WindowKind::StickyShot => {
+                    if let Some(label) = &w.label {
+                        labels.push((label.clone(), w.hidden_to_bubble, w.click_through));
+                    }
+                    if w.hwnd != 0 && w.opacity < 255 {
+                        let _ = win32::set_window_opacity(w.hwnd, 255);
+                    }
+                }
+            }
+            w.hidden_to_bubble = false;
+            w.click_through = false;
+            w.opacity = 255;
+        }
+        labels
+    };
+
+    for (label, was_hidden, was_ghost) in web_labels {
+        if let Some(win) = app.get_webview_window(&label) {
+            if was_ghost {
+                let _ = win.set_ignore_cursor_events(false);
+            }
+            if was_hidden {
+                let _ = win.show();
+                let _ = win.unminimize();
+            }
+        }
+    }
+
+    if let Some(hub) = app.get_webview_window("main") {
+        let _ = hub.show();
+        let _ = hub.unminimize();
+        let _ = hub.set_focus();
+    }
+    emit_state_changed(app);
+    let _ = app.emit(
+        "floatdeck://toast",
+        "Panic Restore: all hidden and ghost windows restored",
+    );
+}
+
+fn perform_quit(app: &AppHandle, state: &SharedState) {
+    {
+        let mut guard = state.lock().unwrap();
+        if guard.shutting_down {
+            return;
+        }
+        guard.shutting_down = true;
+    }
+    // Snapshot bubble & detached tab positions BEFORE closing them.
+    snapshot_overlay_positions_and_save(app, state);
+    restore_all_on_exit(state);
+    let _ = app.global_shortcut().unregister_all();
+
+    let extra_labels: Vec<String> = {
+        let guard = state.lock().unwrap();
+        let mut labels: Vec<String> = guard
+            .tab_icon_hwnds
+            .keys()
+            .map(|t| t.window_label())
+            .collect();
+        labels.extend(guard.sticky_payloads.keys().cloned());
+        labels
+    };
+    for label in extra_labels {
+        if let Some(win) = app.get_webview_window(&label) {
+            let _ = win.close();
+        }
+    }
+
+    app.exit(0);
+}
+
 fn apply_hub_size_and_clamp(app: &AppHandle, expanded: bool) -> Result<(), String> {
     let win = app
         .get_webview_window("main")
         .ok_or_else(|| "Main hub window not found".to_string())?;
 
     let (target_w, target_h) = if expanded {
-        (430.0_f64, 590.0_f64)
+        (440.0_f64, 620.0_f64)
     } else {
         (64.0_f64, 64.0_f64)
     };
@@ -154,6 +309,233 @@ fn apply_hub_size_and_clamp(app: &AppHandle, expanded: bool) -> Result<(), Strin
     }
 
     let _ = win.set_always_on_top(true);
+    Ok(())
+}
+
+fn spawn_tab_icon_internal(
+    tab: HubTab,
+    saved_x: Option<i32>,
+    saved_y: Option<i32>,
+    app: &AppHandle,
+    state: &SharedState,
+) -> Result<(), String> {
+    let label = tab.window_label();
+    if let Some(existing) = app.get_webview_window(&label) {
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
+    let idx = match tab {
+        HubTab::Active => 0.0,
+        HubTab::Launch => 1.0,
+        HubTab::Shots => 2.0,
+    };
+
+    let mut builder =
+        WebviewWindowBuilder::new(app, &label, WebviewUrl::App("float-icon.html".into()))
+            .title(format!("FloatDeck · {}", tab.short_label()))
+            .inner_size(56.0, 56.0)
+            .resizable(false)
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .shadow(false)
+            .visible(true);
+
+    let use_saved = match (saved_x, saved_y) {
+        (Some(x), Some(y)) => win32::is_point_on_any_monitor(x, y),
+        _ => false,
+    };
+
+    if !use_saved {
+        let base_pos = app
+            .get_webview_window("main")
+            .and_then(|w| w.outer_position().ok())
+            .map(|p| (p.x as f64, p.y as f64));
+        if let Some((bx, by)) = base_pos {
+            let scale = app
+                .get_webview_window("main")
+                .and_then(|w| w.scale_factor().ok())
+                .unwrap_or(1.0);
+            let lx = bx / scale;
+            let ly = by / scale;
+            builder = builder.position((lx - 66.0).max(16.0), ly + idx * 64.0);
+        } else {
+            builder = builder.position(60.0, 100.0 + idx * 64.0);
+        }
+    }
+
+    let win = builder
+        .build()
+        .map_err(|e| format!("Failed to spawn floating tab icon: {e}"))?;
+
+    if use_saved {
+        if let (Some(x), Some(y)) = (saved_x, saved_y) {
+            let _ = win.set_position(PhysicalPosition::new(x, y));
+        }
+    }
+
+    let hwnd = get_window_hwnd(&win).unwrap_or(0);
+    {
+        let mut guard = state.lock().unwrap();
+        guard.tab_icon_hwnds.insert(tab, hwnd);
+    }
+
+    let app_clone = app.clone();
+    let state_clone = Arc::clone(state);
+    win.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            let mut guard = state_clone.lock().unwrap();
+            guard.tab_icon_hwnds.remove(&tab);
+            drop(guard);
+            emit_tab_icons_updated(&app_clone);
+        }
+    });
+
+    snapshot_overlay_positions_and_save(app, state);
+    let overlays = get_overlay_hwnds(app, state);
+    win32::enforce_priority_stack(&overlays, &[]);
+    emit_tab_icons_updated(app);
+    Ok(())
+}
+
+fn parse_tab_from_label(label: &str) -> Option<HubTab> {
+    match label {
+        "float-icon-tab-active" => Some(HubTab::Active),
+        "float-icon-tab-launch" => Some(HubTab::Launch),
+        "float-icon-tab-shots" => Some(HubTab::Shots),
+        _ => None,
+    }
+}
+
+#[tauri::command]
+fn get_app_info(state: State<'_, SharedState>) -> AppInfo {
+    let guard = state.lock().unwrap();
+    AppInfo {
+        version: APP_VERSION.into(),
+        author: APP_AUTHOR.into(),
+        team: APP_TEAM.into(),
+        github_url: APP_GITHUB_URL.into(),
+        shortcuts: guard.shortcuts.clone(),
+    }
+}
+
+#[tauri::command]
+fn get_quit_impact(state: State<'_, SharedState>) -> QuitImpact {
+    let guard = state.lock().unwrap();
+    let hidden_count = guard
+        .managed
+        .values()
+        .filter(|w| matches!(w.kind, WindowKind::Native) && w.hidden_to_bubble)
+        .count();
+    let ghost_count = guard
+        .managed
+        .values()
+        .filter(|w| matches!(w.kind, WindowKind::Native) && w.click_through)
+        .count();
+    QuitImpact {
+        hidden_count,
+        ghost_count,
+    }
+}
+
+#[tauri::command]
+fn quit_floatdeck(app: AppHandle, state: State<'_, SharedState>) {
+    perform_quit(&app, state.inner());
+}
+
+#[tauri::command]
+fn panic_restore_windows(app: AppHandle, state: State<'_, SharedState>) {
+    panic_restore_all(&app, state.inner());
+}
+
+#[tauri::command]
+fn list_tab_float_icons(state: State<'_, SharedState>) -> Vec<HubTab> {
+    let guard = state.lock().unwrap();
+    guard.tab_icon_hwnds.keys().copied().collect()
+}
+
+#[tauri::command]
+fn spawn_tab_float_icon(
+    tab: HubTab,
+    app: AppHandle,
+    state: State<'_, SharedState>,
+) -> Result<(), String> {
+    let saved = {
+        let guard = state.lock().unwrap();
+        guard
+            .workspace
+            .tab_icons
+            .iter()
+            .find(|i| i.tab == tab)
+            .map(|i| (i.x, i.y))
+            .unwrap_or((None, None))
+    };
+    spawn_tab_icon_internal(tab, saved.0, saved.1, &app, state.inner())
+}
+
+#[tauri::command]
+fn remove_tab_float_icon(
+    tab: HubTab,
+    app: AppHandle,
+    state: State<'_, SharedState>,
+) -> Result<(), String> {
+    let label = tab.window_label();
+    if let Some(win) = app.get_webview_window(&label) {
+        let _ = win.close();
+    }
+    {
+        let mut guard = state.lock().unwrap();
+        guard.tab_icon_hwnds.remove(&tab);
+        guard.workspace.tab_icons.retain(|i| i.tab != tab);
+        persist_workspace_locked(&guard);
+    }
+    emit_tab_icons_updated(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn get_tab_float_icon_payload(
+    label: String,
+    state: State<'_, SharedState>,
+) -> Result<TabFloatIconPayload, String> {
+    let tab = parse_tab_from_label(&label)
+        .ok_or_else(|| format!("Unknown floating tab icon label: {label}"))?;
+    let guard = state.lock().unwrap();
+    let badge_count = match tab {
+        HubTab::Active => guard.managed.len(),
+        HubTab::Launch => 0,
+        HubTab::Shots => guard.screenshots.len(),
+    };
+    Ok(TabFloatIconPayload {
+        tab,
+        label,
+        title: tab.title().into(),
+        short_label: tab.short_label().into(),
+        badge_count,
+    })
+}
+
+#[tauri::command]
+fn activate_tab_float_icon(
+    tab: HubTab,
+    app: AppHandle,
+    state: State<'_, SharedState>,
+) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+    apply_hub_size_and_clamp(&app, true)?;
+    {
+        let mut guard = state.lock().unwrap();
+        guard.hub_expanded = true;
+    }
+    let _ = app.emit("floatdeck://hub-mode", true);
+    let _ = app.emit("floatdeck://open-tab", tab.as_str());
     Ok(())
 }
 
@@ -233,11 +615,13 @@ async fn launch_item(
 ) -> Result<ManagedWindow, String> {
     match item.kind {
         LaunchTargetKind::BuiltInTool | LaunchTargetKind::WebView => {
-            let (id, label, offset_idx) = {
+            let rule_key = persistence::normalize_rule_key("FloatDeck WebView", Some(&item.target));
+            let (id, label, offset_idx, saved_rule) = {
                 let mut guard = state.lock().unwrap();
                 let id = next_id(&mut guard, "web");
                 let label = format!("float-{id}");
-                (id, label, guard.next_seq)
+                let rule = guard.workspace.window_rules.get(&rule_key).cloned();
+                (id, label, guard.next_seq, rule)
             };
 
             let webview_url = match item.kind {
@@ -257,17 +641,26 @@ async fn launch_item(
                 _ => (520.0, 620.0),
             };
             let cascade = ((offset_idx % 6) as f64) * 28.0;
+            let priority = saved_rule
+                .as_ref()
+                .map(|r| r.priority)
+                .unwrap_or(item.default_priority);
+            let opacity = saved_rule.as_ref().map(|r| r.opacity).unwrap_or(255);
 
             let win = WebviewWindowBuilder::new(&app, &label, webview_url)
                 .title(&item.name)
                 .inner_size(w, h)
                 .position(120.0 + cascade, 80.0 + cascade)
-                .always_on_top(item.default_priority.is_topmost())
+                .always_on_top(priority.is_topmost())
                 .decorations(true)
                 .build()
                 .map_err(|e| format!("Failed to open floating web window: {e}"))?;
 
             let hwnd = get_window_hwnd(&win).unwrap_or(0);
+            if hwnd != 0 && opacity < 255 {
+                let _ = win32::set_window_opacity(hwnd, opacity);
+            }
+
             let managed = ManagedWindow {
                 id: id.clone(),
                 label: Some(label.clone()),
@@ -276,9 +669,9 @@ async fn launch_item(
                 title: item.name.clone(),
                 process_name: "FloatDeck WebView".into(),
                 kind: WindowKind::Web,
-                priority: item.default_priority,
+                priority,
                 hidden_to_bubble: false,
-                opacity: 255,
+                opacity,
                 click_through: false,
                 url: Some(item.target.clone()),
             };
@@ -320,7 +713,8 @@ async fn launch_item(
                     std::thread::sleep(std::time::Duration::from_millis(140));
                     let open = win32::enumerate_open_windows(self_pid, &managed_hwnds);
                     if let Some(pid) = launched_pid {
-                        if let Some(found) = open.iter().find(|w| w.pid == pid && !w.already_managed) {
+                        if let Some(found) = open.iter().find(|w| w.pid == pid && !w.already_managed)
+                        {
                             return Some(found.clone());
                         }
                     }
@@ -343,12 +737,24 @@ async fn launch_item(
                 )
             })?;
 
-            let id = {
+            let rule_key = persistence::normalize_rule_key(&found.process_name, None);
+            let (id, saved_rule) = {
                 let mut guard = state.lock().unwrap();
-                next_id(&mut guard, "nat")
+                let id = next_id(&mut guard, "nat");
+                let rule = guard.workspace.window_rules.get(&rule_key).cloned();
+                (id, rule)
             };
 
-            let _ = win32::set_priority_tier(found.hwnd, item.default_priority);
+            let priority = saved_rule
+                .as_ref()
+                .map(|r| r.priority)
+                .unwrap_or(item.default_priority);
+            let opacity = saved_rule.as_ref().map(|r| r.opacity).unwrap_or(255);
+
+            let _ = win32::set_priority_tier(found.hwnd, priority);
+            if opacity < 255 {
+                let _ = win32::set_window_opacity(found.hwnd, opacity);
+            }
 
             let managed = ManagedWindow {
                 id: id.clone(),
@@ -358,9 +764,9 @@ async fn launch_item(
                 title: found.title,
                 process_name: found.process_name,
                 kind: WindowKind::Native,
-                priority: item.default_priority,
+                priority,
                 hidden_to_bubble: false,
-                opacity: 255,
+                opacity,
                 click_through: false,
                 url: None,
             };
@@ -388,18 +794,30 @@ fn attach_desktop_window(
         return Err("Selected window is no longer valid".into());
     }
 
-    let tier = priority.unwrap_or(PriorityTier::Pinned);
-    let mut guard = state.lock().unwrap();
-    if let Some(existing) = guard.managed.values().find(|w| w.hwnd == hwnd).cloned() {
-        return Ok(existing);
-    }
-
-    let id = next_id(&mut guard, "nat");
     let title = win32::get_window_title_by_raw(hwnd);
     let (pid, process_name) = win32::get_process_info_by_raw(hwnd);
-    drop(guard);
+    let rule_key = persistence::normalize_rule_key(&process_name, None);
+
+    let (id, tier, opacity) = {
+        let mut guard = state.lock().unwrap();
+        if let Some(existing) = guard.managed.values().find(|w| w.hwnd == hwnd).cloned() {
+            return Ok(existing);
+        }
+        let rule = guard.workspace.window_rules.get(&rule_key).cloned();
+        let id = next_id(&mut guard, "nat");
+        let tier = rule
+            .as_ref()
+            .map(|r| r.priority)
+            .or(priority)
+            .unwrap_or(PriorityTier::Pinned);
+        let opacity = rule.as_ref().map(|r| r.opacity).unwrap_or(255);
+        (id, tier, opacity)
+    };
 
     let _ = win32::set_priority_tier(hwnd, tier);
+    if opacity < 255 {
+        let _ = win32::set_window_opacity(hwnd, opacity);
+    }
 
     let managed = ManagedWindow {
         id: id.clone(),
@@ -415,7 +833,7 @@ fn attach_desktop_window(
         kind: WindowKind::Native,
         priority: tier,
         hidden_to_bubble: false,
-        opacity: 255,
+        opacity,
         click_through: false,
         url: None,
     };
@@ -462,8 +880,17 @@ fn set_window_priority(
 
     {
         let mut guard = state.lock().unwrap();
+        let mut rule_update = None;
         if let Some(entry) = guard.managed.get_mut(&id) {
             entry.priority = priority;
+            if !matches!(entry.kind, WindowKind::StickyShot) {
+                let key = persistence::normalize_rule_key(&entry.process_name, entry.url.as_deref());
+                rule_update = Some((key, entry.priority, entry.opacity));
+            }
+        }
+        if let Some((key, prio, op)) = rule_update {
+            persistence::update_window_rule(&mut guard.workspace, key, prio, op);
+            persist_workspace_locked(&guard);
         }
     }
 
@@ -496,9 +923,11 @@ fn toggle_window_hidden(
             if let Some(label) = &target.label {
                 if let Some(win) = app.get_webview_window(label) {
                     if hidden {
-                        win.hide().map_err(|e| format!("Failed to hide window: {e}"))?;
+                        win.hide()
+                            .map_err(|e| format!("Failed to hide window: {e}"))?;
                     } else {
-                        win.show().map_err(|e| format!("Failed to show window: {e}"))?;
+                        win.show()
+                            .map_err(|e| format!("Failed to show window: {e}"))?;
                         let _ = win.unminimize();
                         let _ = win.set_focus();
                     }
@@ -577,8 +1006,17 @@ fn set_window_opacity(
 
     {
         let mut guard = state.lock().unwrap();
+        let mut rule_update = None;
         if let Some(entry) = guard.managed.get_mut(&id) {
             entry.opacity = clamped;
+            if !matches!(entry.kind, WindowKind::StickyShot) {
+                let key = persistence::normalize_rule_key(&entry.process_name, entry.url.as_deref());
+                rule_update = Some((key, entry.priority, entry.opacity));
+            }
+        }
+        if let Some((key, prio, op)) = rule_update {
+            persistence::update_window_rule(&mut guard.workspace, key, prio, op);
+            persist_workspace_locked(&guard);
         }
     }
     emit_state_changed(&app);
@@ -685,8 +1123,13 @@ fn untrack_or_close_window(
                     if let Some(win) = app.get_webview_window(label) {
                         if close_app {
                             let _ = win.close();
-                        } else if w.hidden_to_bubble {
-                            let _ = win.show();
+                        } else {
+                            if w.click_through {
+                                let _ = win.set_ignore_cursor_events(false);
+                            }
+                            if w.hidden_to_bubble {
+                                let _ = win.show();
+                            }
                         }
                     }
                 }
@@ -704,7 +1147,9 @@ async fn perform_window_capture(
     state: &SharedState,
 ) -> Result<ScreenshotRecord, String> {
     if target.hidden_to_bubble {
-        return Err("Window is collapsed in the bubble — restore it first to take a screenshot".into());
+        return Err(
+            "Window is collapsed in the bubble — restore it first to take a screenshot".into(),
+        );
     }
     let dir = {
         let guard = state.lock().unwrap();
@@ -868,12 +1313,13 @@ fn set_hub_expanded(
         let mut guard = state.lock().unwrap();
         guard.hub_expanded = expanded;
     }
+    snapshot_overlay_positions_and_save(&app, state.inner());
     let _ = app.emit("floatdeck://hub-mode", expanded);
     Ok(expanded)
 }
 
 #[tauri::command]
-fn snap_hub_to_edge(app: AppHandle) -> Result<(), String> {
+fn snap_hub_to_edge(app: AppHandle, state: State<'_, SharedState>) -> Result<(), String> {
     let win = app
         .get_webview_window("main")
         .ok_or_else(|| "Main hub window not found".to_string())?;
@@ -887,25 +1333,33 @@ fn snap_hub_to_edge(app: AppHandle) -> Result<(), String> {
         let y = (work.top + margin).max(work.top);
         win.set_position(PhysicalPosition::new(x, y))
             .map_err(|e| format!("Failed to snap hub: {e}"))?;
+        snapshot_overlay_positions_and_save(&app, state.inner());
         return Ok(());
     }
     let _ = win.set_position(LogicalPosition::new(40.0, 40.0));
     Ok(())
 }
 
-fn setup_tray_and_shortcuts(app: &AppHandle, state: SharedState) {
+fn setup_tray(app: &AppHandle, state: SharedState) {
     if let (Ok(toggle_item), Ok(snap_item), Ok(restore_item), Ok(quit_item)) = (
         MenuItem::with_id(app, "tray_toggle", "Expand / Collapse Bubble", true, None::<&str>),
         MenuItem::with_id(app, "tray_snap", "Move Bubble to Corner", true, None::<&str>),
-        MenuItem::with_id(app, "tray_restore", "Restore All Hidden Windows", true, None::<&str>),
+        MenuItem::with_id(
+            app,
+            "tray_restore",
+            "Panic Restore All (Alt+Shift+R)",
+            true,
+            None::<&str>,
+        ),
         MenuItem::with_id(app, "tray_quit", "Quit FloatDeck", true, None::<&str>),
     ) {
-        if let Ok(menu) = Menu::with_items(app, &[&toggle_item, &snap_item, &restore_item, &quit_item])
+        if let Ok(menu) =
+            Menu::with_items(app, &[&toggle_item, &snap_item, &restore_item, &quit_item])
         {
             let state_menu = Arc::clone(&state);
             let mut builder = TrayIconBuilder::new()
                 .menu(&menu)
-                .tooltip("FloatDeck — Floating Workspace")
+                .tooltip(format!("FloatDeck v{APP_VERSION} — {APP_AUTHOR} · {APP_TEAM}"))
                 .show_menu_on_left_click(false);
             if let Some(icon) = app.default_window_icon() {
                 builder = builder.icon(icon.clone());
@@ -948,23 +1402,14 @@ fn setup_tray_and_shortcuts(app: &AppHandle, state: SharedState) {
                         }
                     }
                     "tray_snap" => {
-                        let _ = snap_hub_to_edge(app.clone());
+                        let shared = app.state::<SharedState>();
+                        let _ = snap_hub_to_edge(app.clone(), shared);
                     }
                     "tray_restore" => {
-                        restore_all_on_exit(&state);
-                        {
-                            let mut guard = state.lock().unwrap();
-                            for w in guard.managed.values_mut() {
-                                w.hidden_to_bubble = false;
-                                w.click_through = false;
-                                w.opacity = 255;
-                            }
-                        }
-                        emit_state_changed(app);
+                        panic_restore_all(app, &state);
                     }
                     "tray_quit" => {
-                        restore_all_on_exit(&state);
-                        app.exit(0);
+                        perform_quit(app, &state);
                     }
                     _ => {}
                 })
@@ -980,30 +1425,47 @@ pub fn run() {
         start_menu_items: Vec::new(),
         screenshots: Vec::new(),
         sticky_payloads: HashMap::new(),
+        tab_icon_hwnds: HashMap::new(),
+        shortcuts: Vec::new(),
+        workspace: WorkspaceState::default(),
         next_seq: 0,
         hub_expanded: false,
+        shutting_down: false,
         screenshots_dir: PathBuf::from("screenshots"),
         custom_items_path: PathBuf::from("custom_items.json"),
+        workspace_path: PathBuf::from("workspace_state.json"),
     }));
 
     let state_setup = Arc::clone(&state);
     let state_run = Arc::clone(&state);
 
     let app = tauri::Builder::default()
+        // Must be registered first so secondary launches focus the existing instance.
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.show();
+                let _ = win.unminimize();
+                let _ = win.set_focus();
+            }
+            if apply_hub_size_and_clamp(app, true).is_ok() {
+                let shared = app.state::<SharedState>();
+                shared.lock().unwrap().hub_expanded = true;
+                let _ = app.emit("floatdeck://hub-mode", true);
+            }
+        }))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
                     if event.state() != ShortcutState::Pressed {
                         return;
                     }
-                    let toggle_shortcut = Shortcut::new(
-                        Some(Modifiers::ALT | Modifiers::SHIFT),
-                        Code::Space,
-                    );
-                    let snap_shortcut = Shortcut::new(
-                        Some(Modifiers::ALT | Modifiers::SHIFT),
-                        Code::KeyS,
-                    );
+                    let toggle_shortcut =
+                        Shortcut::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::Space);
+                    let snap_shortcut =
+                        Shortcut::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyS);
+                    let panic_shortcut =
+                        Shortcut::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyR);
+
                     let shared = app.state::<SharedState>();
                     if shortcut == &toggle_shortcut {
                         let next = !shared.lock().unwrap().hub_expanded;
@@ -1020,12 +1482,23 @@ pub fn run() {
                                 let _ = perform_window_capture(target, &app_clone, &st_clone).await;
                             });
                         }
+                    } else if shortcut == &panic_shortcut {
+                        panic_restore_all(app, shared.inner());
                     }
                 })
                 .build(),
         )
         .manage(state)
         .invoke_handler(tauri::generate_handler![
+            get_app_info,
+            get_quit_impact,
+            quit_floatdeck,
+            panic_restore_windows,
+            list_tab_float_icons,
+            spawn_tab_float_icon,
+            remove_tab_float_icon,
+            get_tab_float_icon_payload,
+            activate_tab_float_icon,
             list_managed_windows,
             list_desktop_windows,
             get_launcher_items,
@@ -1055,17 +1528,47 @@ pub fn run() {
                 .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
             let shots_dir = app_data.join("screenshots");
             let custom_path = app_data.join("custom_items.json");
+            let workspace_path = app_data.join("workspace_state.json");
             let custom_items = launcher::load_custom_items(&custom_path);
+            let workspace = persistence::load_workspace_state(&workspace_path);
+            let saved_hub_pos = (workspace.hub_x, workspace.hub_y);
+            let saved_tab_icons = workspace.tab_icons.clone();
 
             {
                 let mut guard = state_setup.lock().unwrap();
-                guard.screenshots_dir = shots_dir;
+                guard.screenshots_dir = shots_dir.clone();
                 guard.custom_items_path = custom_path;
+                guard.workspace_path = workspace_path;
                 guard.custom_items = custom_items;
+                guard.workspace = workspace;
             }
 
-            // Position bubble cleanly near top-right work area on launch
-            let _ = snap_hub_to_edge(app.handle().clone());
+            // Restore main bubble coordinates if still on a connected monitor; else snap to corner
+            let restored_hub = match saved_hub_pos {
+                (Some(x), Some(y)) if win32::is_point_on_any_monitor(x, y) => {
+                    if let Some(win) = app.get_webview_window("main") {
+                        win.set_position(PhysicalPosition::new(x, y)).is_ok()
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if !restored_hub {
+                let shared = app.state::<SharedState>();
+                let _ = snap_hub_to_edge(app.handle().clone(), shared);
+            }
+
+            // Respawn saved detached HUD tab icons
+            for saved in saved_tab_icons {
+                let _ = spawn_tab_icon_internal(
+                    saved.tab,
+                    saved.x,
+                    saved.y,
+                    app.handle(),
+                    &state_setup,
+                );
+            }
 
             // Load Start Menu shortcuts in background without blocking UI startup
             let app_handle_scan = app.handle().clone();
@@ -1079,13 +1582,59 @@ pub fn run() {
                 let _ = app_handle_scan.emit("floatdeck://launcher-updated", ());
             });
 
-            // Register global shortcuts cleanly (ignore if bound by another app)
-            let toggle_sc = Shortcut::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::Space);
-            let snap_sc = Shortcut::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyS);
-            let _ = app.global_shortcut().register(toggle_sc);
-            let _ = app.global_shortcut().register(snap_sc);
+            // Reload saved PNG screenshots from disk in background
+            let app_handle_shots = app.handle().clone();
+            let state_shots = Arc::clone(&state_setup);
+            std::thread::spawn(move || {
+                let loaded = screenshot::load_saved_screenshots(&shots_dir, 20);
+                if !loaded.is_empty() {
+                    let mut guard = state_shots.lock().unwrap();
+                    let existing_files: HashSet<String> =
+                        guard.screenshots.iter().map(|s| s.file_name.clone()).collect();
+                    for rec in loaded {
+                        if !existing_files.contains(&rec.file_name) {
+                            guard.screenshots.push(rec);
+                        }
+                    }
+                    guard.screenshots.truncate(20);
+                    drop(guard);
+                    let _ = app_handle_shots.emit("floatdeck://screenshots-updated", ());
+                }
+            });
 
-            setup_tray_and_shortcuts(app.handle(), Arc::clone(&state_setup));
+            // Register global shortcuts and record registration status
+            let specs = [
+                (
+                    Shortcut::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::Space),
+                    "Alt+Shift+Space",
+                    "Toggle HUD",
+                ),
+                (
+                    Shortcut::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyS),
+                    "Alt+Shift+S",
+                    "Capture Top Window",
+                ),
+                (
+                    Shortcut::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyR),
+                    "Alt+Shift+R",
+                    "Panic Restore All",
+                ),
+            ];
+            let mut shortcut_statuses = Vec::new();
+            for (sc, combo, action) in specs {
+                let ok = app.global_shortcut().register(sc).is_ok();
+                shortcut_statuses.push(ShortcutStatus {
+                    combo: combo.into(),
+                    action: action.into(),
+                    registered: ok,
+                });
+            }
+            {
+                let mut guard = state_setup.lock().unwrap();
+                guard.shortcuts = shortcut_statuses;
+            }
+
+            setup_tray(app.handle(), Arc::clone(&state_setup));
 
             // Reactive OS window event listener (~0% idle CPU)
             let app_handle_hook = app.handle().clone();
@@ -1101,8 +1650,9 @@ pub fn run() {
                             .map(|w| (w.hwnd, w.priority))
                             .collect()
                     };
-                    if !stack_pairs.is_empty() || get_hub_hwnd(&app_handle_hook).is_some() {
-                        win32::enforce_priority_stack(get_hub_hwnd(&app_handle_hook), &stack_pairs);
+                    let overlays = get_overlay_hwnds(&app_handle_hook, &state_hook);
+                    if !stack_pairs.is_empty() || !overlays.is_empty() {
+                        win32::enforce_priority_stack(&overlays, &stack_pairs);
                     }
                 }
                 WinHookEvent::WindowDestroyed(hwnd) => {
@@ -1123,8 +1673,12 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building FloatDeck");
 
-    app.run(move |_app_handle, event| {
+    app.run(move |app_handle, event| {
         if matches!(event, RunEvent::Exit) {
+            let already_saved = state_run.lock().unwrap().shutting_down;
+            if !already_saved {
+                snapshot_overlay_positions_and_save(app_handle, &state_run);
+            }
             restore_all_on_exit(&state_run);
         }
     });

@@ -1,8 +1,9 @@
 [package]
 name = "floatdeck"
-version = "0.1.0"
+version = "0.2.1"
 description = "Lightweight floating multitasking workspace, app launcher, top-priority manager, and per-window screenshot platform"
-authors = ["FloatDeck"]
+authors = ["HasithWLi", "Team Zentynova"]
+repository = "https://github.com/HasithaLWi/floatdeck"
 edition = "2021"
 
 [build-dependencies]
@@ -11,6 +12,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-global-shortcut = "2"
+tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }

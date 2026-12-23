@@ -141,31 +141,136 @@ html, body {
 
 .header-actions {
   display: flex;
-  gap: 6px;
+  gap: 5px;
+  align-items: center;
+}
+
+.quit-btn:hover {
+  border-color: var(--danger);
+  background: rgba(239, 68, 68, 0.22);
+  color: #fecaca;
+}
+
+.quit-confirm {
+  padding: 7px 10px;
+  background: rgba(127, 29, 29, 0.45);
+  border-bottom: 1px solid rgba(239, 68, 68, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: #fecaca;
+}
+
+.quit-confirm-actions {
+  display: flex;
+  gap: 5px;
+}
+
+.danger-solid {
+  background: #dc2626;
+  border-color: #f87171;
+  color: #fff;
+}
+
+.danger-solid:hover {
+  background: #b91c1c;
 }
 
 .tab-bar {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   gap: 6px;
-  padding: 8px 10px;
+  padding: 7px 10px;
   border-bottom: 1px solid var(--border);
   background: rgba(15, 23, 42, 0.65);
 }
 
+.tab-group {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  min-width: 0;
+}
+
 .tab-btn {
+  flex: 1;
+  min-width: 0;
   border: 1px solid transparent;
   background: transparent;
   color: var(--muted);
-  border-radius: 8px;
-  padding: 6px 8px;
-  font-size: 12px;
+  border-radius: 8px 4px 4px 8px;
+  padding: 6px 6px;
+  font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
   display: flex;
   align-items: center;
   justify-content: center;
+  gap: 5px;
+}
+
+.tab-float-btn {
+  border: 1px solid transparent;
+  background: rgba(148, 163, 184, 0.08);
+  color: var(--muted);
+  border-radius: 4px 8px 8px 4px;
+  padding: 0 6px;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.tab-float-btn:hover {
+  color: var(--text);
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.14);
+}
+
+.tab-float-btn.detached {
+  color: #7dd3fc;
+  background: rgba(56, 189, 248, 0.22);
+  border-color: rgba(56, 189, 248, 0.55);
+}
+
+.active-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 6px;
+}
+
+.hud-footer {
+  height: 28px;
+  padding: 0 11px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10px;
+  color: var(--muted);
+  background: rgba(15, 23, 42, 0.92);
+  border-top: 1px solid var(--border);
+}
+
+.footer-right {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.footer-link {
+  color: #7dd3fc;
+  cursor: pointer;
+}
+
+.footer-link:hover {
+  text-decoration: underline;
+}
+
+.shortcut-warn {
+  color: #fcd34d;
+  font-weight: 600;
 }
 
 .tab-btn:hover {

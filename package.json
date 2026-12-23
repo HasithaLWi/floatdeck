@@ -1,7 +1,14 @@
 {
   "name": "floatdeck",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.1",
+  "description": "Lightweight floating multitasking workspace, app launcher, top-priority manager, and per-window screenshot platform",
+  "author": "HasithWLi, Team Zentynova <https://github.com/HasithaLWi>",
+  "homepage": "https://github.com/HasithaLWi/floatdeck",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/HasithaLWi/floatdeck.git"
+  },
   "type": "module",
   "scripts": {
     "dev": "vite",

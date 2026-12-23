@@ -3,6 +3,7 @@
 mod app;
 mod launcher;
 mod models;
+mod persistence;
 mod screenshot;
 mod win32;
 

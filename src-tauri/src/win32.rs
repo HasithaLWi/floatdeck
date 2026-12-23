@@ -283,8 +283,8 @@ mod imp {
     }
 
     /// Re-asserts topmost stacking order:
-    /// Pinned (Tier 1) sits below High (Tier 2), and FloatDeck Hub sits above all.
-    pub fn enforce_priority_stack(hub_hwnd: Option<isize>, items: &[(isize, PriorityTier)]) {
+    /// Pinned (Tier 1) sits below High (Tier 2), and all FloatDeck overlay bubbles sit above all.
+    pub fn enforce_priority_stack(overlay_hwnds: &[isize], items: &[(isize, PriorityTier)]) {
         unsafe {
             // Apply Pinned first, then High so High rises above Pinned in HWND_TOPMOST band.
             for tier in [PriorityTier::Pinned, PriorityTier::High] {
@@ -302,10 +302,10 @@ mod imp {
                     }
                 }
             }
-            if let Some(hub) = hub_hwnd {
-                if is_valid_window(hub) {
+            for &overlay in overlay_hwnds {
+                if is_valid_window(overlay) {
                     let _ = SetWindowPos(
-                        to_hwnd(hub),
+                        to_hwnd(overlay),
                         HWND_TOPMOST,
                         0,
                         0,
@@ -399,6 +399,14 @@ mod imp {
             );
         }
         Ok(())
+    }
+
+    pub fn is_point_on_any_monitor(x: i32, y: i32) -> bool {
+        unsafe {
+            use windows::Win32::Foundation::POINT;
+            use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
+            !MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL).is_invalid()
+        }
     }
 
     pub fn get_monitor_work_area(hwnd_raw: isize) -> RECT {
@@ -606,7 +614,10 @@ mod imp {
     pub fn set_priority_tier(_hwnd_raw: isize, _tier: PriorityTier) -> Result<(), String> {
         Err("Only supported on Windows".into())
     }
-    pub fn enforce_priority_stack(_hub_hwnd: Option<isize>, _items: &[(isize, PriorityTier)]) {}
+    pub fn enforce_priority_stack(_overlay_hwnds: &[isize], _items: &[(isize, PriorityTier)]) {}
+    pub fn is_point_on_any_monitor(_x: i32, _y: i32) -> bool {
+        true
+    }
     pub fn set_window_hidden(_hwnd_raw: isize, _hidden: bool) -> Result<(), String> {
         Err("Only supported on Windows".into())
     }

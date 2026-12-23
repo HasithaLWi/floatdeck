@@ -1,5 +1,53 @@
 use crate::models::ScreenshotRecord;
+use image::codecs::png::PngEncoder;
+use image::{ColorType, ImageEncoder, RgbaImage};
 use std::path::Path;
+
+fn build_thumbnail_data_url(img: &RgbaImage) -> Result<String, String> {
+    let max_preview_w = 420u32;
+    let thumb = if img.width() > max_preview_w {
+        let ratio = max_preview_w as f32 / img.width() as f32;
+        let thumb_h = ((img.height() as f32) * ratio).round().max(1.0) as u32;
+        image::imageops::resize(
+            img,
+            max_preview_w,
+            thumb_h,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        img.clone()
+    };
+
+    let mut thumb_bytes = Vec::new();
+    PngEncoder::new(&mut thumb_bytes)
+        .write_image(
+            thumb.as_raw(),
+            thumb.width(),
+            thumb.height(),
+            ColorType::Rgba8.into(),
+        )
+        .map_err(|e| format!("Failed to encode thumbnail: {e}"))?;
+
+    Ok(format!("data:image/png;base64,{}", encode_base64(&thumb_bytes)))
+}
+
+fn parse_screenshot_filename(file_name: &str) -> (String, String) {
+    let stem = file_name.strip_suffix(".png").unwrap_or(file_name);
+    if let Some((title_part, ts_part)) = stem.rsplit_once('_') {
+        if !ts_part.is_empty() && ts_part.chars().all(|c| c.is_ascii_digit()) {
+            let readable = title_part.replace('_', " ").trim().to_string();
+            return (
+                if readable.is_empty() {
+                    "Saved Shot".into()
+                } else {
+                    readable
+                },
+                ts_part.to_string(),
+            );
+        }
+    }
+    (stem.replace('_', " "), "0".into())
+}
 
 fn sanitize_filename(name: &str) -> String {
     let cleaned: String = name
@@ -52,8 +100,6 @@ pub fn capture_window_png(
     screenshots_dir: &Path,
 ) -> Result<ScreenshotRecord, String> {
     use crate::win32::{get_extended_bounds, is_minimized, is_valid_window, to_hwnd};
-    use image::codecs::png::PngEncoder;
-    use image::{ColorType, ImageEncoder, RgbaImage};
     use std::ffi::c_void;
     use std::time::{SystemTime, UNIX_EPOCH};
     use windows::Win32::Foundation::RECT;
@@ -170,32 +216,7 @@ pub fn capture_window_png(
         .save(&file_path)
         .map_err(|e| format!("Failed to save screenshot PNG: {e}"))?;
 
-    // Build compact thumbnail preview for instant UI display
-    let max_preview_w = 420u32;
-    let thumb = if crop_w > max_preview_w {
-        let ratio = max_preview_w as f32 / crop_w as f32;
-        let thumb_h = ((crop_h as f32) * ratio).round().max(1.0) as u32;
-        image::imageops::resize(
-            &cropped,
-            max_preview_w,
-            thumb_h,
-            image::imageops::FilterType::Triangle,
-        )
-    } else {
-        cropped
-    };
-
-    let mut thumb_bytes = Vec::new();
-    PngEncoder::new(&mut thumb_bytes)
-        .write_image(
-            thumb.as_raw(),
-            thumb.width(),
-            thumb.height(),
-            ColorType::Rgba8.into(),
-        )
-        .map_err(|e| format!("Failed to encode thumbnail: {e}"))?;
-
-    let preview_data_url = format!("data:image/png;base64,{}", encode_base64(&thumb_bytes));
+    let preview_data_url = build_thumbnail_data_url(&cropped)?;
 
     Ok(ScreenshotRecord {
         id: format!("shot-{epoch_ms}"),
@@ -220,6 +241,62 @@ pub fn capture_window_png(
     Err("Per-window capture is currently implemented for Windows".into())
 }
 
+pub fn load_saved_screenshots(dir: &Path, max_count: usize) -> Vec<ScreenshotRecord> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            let is_png = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| ext.eq_ignore_ascii_case("png"))
+                .unwrap_or(false);
+            if !is_png {
+                return None;
+            }
+            let modified = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((modified, path))
+        })
+        .collect();
+
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.truncate(max_count);
+
+    let mut records = Vec::new();
+    for (_, path) in files {
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()).map(String::from) else {
+            continue;
+        };
+        let Ok(dynamic) = image::open(&path) else {
+            continue;
+        };
+        let rgba = dynamic.to_rgba8();
+        let (width, height) = (rgba.width(), rgba.height());
+        let Ok(preview_data_url) = build_thumbnail_data_url(&rgba) else {
+            continue;
+        };
+        let (window_title, created_at) = parse_screenshot_filename(&file_name);
+        records.push(ScreenshotRecord {
+            id: format!("shot-disk-{file_name}"),
+            window_id: String::new(),
+            window_title,
+            file_path: path.to_string_lossy().to_string(),
+            file_name,
+            width,
+            height,
+            created_at,
+            preview_data_url,
+        });
+    }
+    records
+}
+
 pub fn load_image_as_data_url(file_path: &str) -> Result<String, String> {
     let bytes = std::fs::read(file_path).map_err(|e| format!("Failed to read image: {e}"))?;
     Ok(format!("data:image/png;base64,{}", encode_base64(&bytes)))
@@ -239,5 +316,12 @@ mod tests {
     fn encodes_base64_rfc4648() {
         assert_eq!(encode_base64(b"float"), "ZmxvYXQ=");
         assert_eq!(encode_base64(b"hi"), "aGk=");
+    }
+
+    #[test]
+    fn parses_saved_screenshot_filenames() {
+        let (title, ts) = parse_screenshot_filename("Windows_Terminal_1760000123456.png");
+        assert_eq!(title, "Windows Terminal");
+        assert_eq!(ts, "1760000123456");
     }
 }

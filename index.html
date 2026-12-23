@@ -24,18 +24,36 @@
         <div class="brand" data-tauri-drag-region>
           <span class="brand-dot"></span>
           <span class="brand-name" data-tauri-drag-region>FloatDeck</span>
-          <span class="brand-sub" data-tauri-drag-region>Alt+Shift+Space</span>
+          <span id="brand-version" class="brand-sub" data-tauri-drag-region>v0.2.1</span>
         </div>
         <div class="header-actions">
           <button id="btn-snap-hub" class="icon-btn" title="Snap bubble to corner">◹</button>
-          <button id="btn-collapse" class="icon-btn primary-pill" title="Hide to floating mini icon">● Mini</button>
+          <button id="btn-collapse" class="icon-btn primary-pill" title="Collapse to floating mini icon">● Mini</button>
+          <button id="btn-quit" class="icon-btn quit-btn" title="Close and turn off FloatDeck">✕</button>
         </div>
       </header>
 
+      <div id="quit-confirm" class="quit-confirm hidden">
+        <span id="quit-confirm-text">Restore active windows and quit FloatDeck?</span>
+        <div class="quit-confirm-actions">
+          <button id="btn-quit-cancel" class="mini-btn">Cancel</button>
+          <button id="btn-quit-confirm" class="mini-btn danger-solid">Restore & Quit</button>
+        </div>
+      </div>
+
       <nav class="tab-bar">
-        <button class="tab-btn active" data-tab="active">Active <span id="count-active" class="pill-count">0</span></button>
-        <button class="tab-btn" data-tab="launch">Launch</button>
-        <button class="tab-btn" data-tab="shots">Shots <span id="count-shots" class="pill-count">0</span></button>
+        <div class="tab-group">
+          <button class="tab-btn active" data-tab="active">Active <span id="count-active" class="pill-count">0</span></button>
+          <button class="tab-float-btn" data-float-tab="active" title="Pop out separate floating icon for Active tab">↗</button>
+        </div>
+        <div class="tab-group">
+          <button class="tab-btn" data-tab="launch">Launch</button>
+          <button class="tab-float-btn" data-float-tab="launch" title="Pop out separate floating icon for Launch tab">↗</button>
+        </div>
+        <div class="tab-group">
+          <button class="tab-btn" data-tab="shots">Shots <span id="count-shots" class="pill-count">0</span></button>
+          <button class="tab-float-btn" data-float-tab="shots" title="Pop out separate floating icon for Shots tab">↗</button>
+        </div>
       </nav>
 
       <div id="toast-bar" class="toast hidden"></div>
@@ -48,6 +66,11 @@
           </select>
           <button id="btn-refresh-open" class="icon-btn" title="Refresh open desktop windows">↻</button>
           <button id="btn-attach-selected" class="btn-accent">Attach</button>
+        </div>
+
+        <div class="active-subbar">
+          <span class="muted">Hotkeys: Alt+Shift+Space · S (shot) · R (restore)</span>
+          <button id="btn-panic-restore" class="mini-btn" title="Restore all hidden and ghost windows (Alt+Shift+R)">↺ Restore All</button>
         </div>
 
         <div id="hidden-chips" class="hidden-chips hidden"></div>
@@ -90,6 +113,14 @@
         </div>
         <div id="shots-list" class="shots-grid"></div>
       </section>
+
+      <footer class="hud-footer">
+        <span id="footer-credits" class="footer-credits">HasithWLi · Team Zentynova</span>
+        <div class="footer-right">
+          <span id="shortcut-warn" class="shortcut-warn hidden" title="">⚠ Hotkey</span>
+          <span id="footer-github" class="footer-link" title="https://github.com/HasithaLWi/floatdeck">github.com/HasithaLWi</span>
+        </div>
+      </footer>
     </div>
 
     <script type="module" src="/src/main.ts"></script>
