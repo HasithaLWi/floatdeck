@@ -2,7 +2,6 @@ use crate::models::{OpenDesktopWindow, PriorityTier, SnapPreset};
 
 #[derive(Debug, Clone)]
 pub enum WinHookEvent {
-    ForegroundChanged,
     WindowDestroyed(isize),
 }
 
@@ -11,27 +10,32 @@ mod imp {
     use super::*;
     use std::ffi::c_void;
     use std::path::Path;
-    use std::sync::OnceLock;
     use std::sync::mpsc::Sender;
+    use std::sync::OnceLock;
+    use windows::core::PCWSTR;
     use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, RECT, WPARAM};
-    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::Graphics::Dwm::{
+        DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
     use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetAncestor, GetMessageW, GetWindowLongPtrW, GetWindowRect,
         GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-        IsWindowVisible, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, EVENT_OBJECT_DESTROY, EVENT_SYSTEM_FOREGROUND, GA_ROOT,
-        GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA, MSG, OBJID_WINDOW, SWP_FRAMECHANGED,
+        IsWindowVisible, IsZoomed, SetForegroundWindow, SetLayeredWindowAttributes,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, EVENT_OBJECT_DESTROY, GA_ROOT, GWL_EXSTYLE,
+        HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA, MSG, OBJID_WINDOW, SWP_FRAMECHANGED,
         SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
         SW_SHOWNORMAL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_EX_APPWINDOW,
         WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
-    use windows::core::PCWSTR;
 
     static HOOK_TX: OnceLock<Sender<WinHookEvent>> = OnceLock::new();
 
@@ -57,6 +61,13 @@ mod imp {
             return false;
         }
         unsafe { IsIconic(to_hwnd(hwnd_raw)).as_bool() }
+    }
+
+    pub fn is_maximized(hwnd_raw: isize) -> bool {
+        if !is_valid_window(hwnd_raw) {
+            return false;
+        }
+        unsafe { IsZoomed(to_hwnd(hwnd_raw)).as_bool() }
     }
 
     pub fn get_window_title(hwnd: HWND) -> String {
@@ -249,7 +260,10 @@ mod imp {
                 SW_SHOWNORMAL,
             );
             if (res.0 as isize) <= 32 {
-                return Err(format!("Failed to launch '{trimmed}' (ShellExecute code {})", res.0 as isize));
+                return Err(format!(
+                    "Failed to launch '{trimmed}' (ShellExecute code {})",
+                    res.0 as isize
+                ));
             }
         }
         Ok(None)
@@ -282,39 +296,17 @@ mod imp {
         }
     }
 
-    /// Re-asserts topmost stacking order:
-    /// Pinned (Tier 1) sits below High (Tier 2), and all FloatDeck overlay bubbles sit above all.
-    pub fn enforce_priority_stack(overlay_hwnds: &[isize], items: &[(isize, PriorityTier)]) {
-        unsafe {
-            // Apply Pinned first, then High so High rises above Pinned in HWND_TOPMOST band.
-            for tier in [PriorityTier::Pinned, PriorityTier::High] {
-                for &(hwnd_raw, item_tier) in items {
-                    if item_tier == tier && is_valid_window(hwnd_raw) {
-                        let _ = SetWindowPos(
-                            to_hwnd(hwnd_raw),
-                            HWND_TOPMOST,
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                        );
-                    }
-                }
-            }
-            for &overlay in overlay_hwnds {
-                if is_valid_window(overlay) {
-                    let _ = SetWindowPos(
-                        to_hwnd(overlay),
-                        HWND_TOPMOST,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
-                }
-            }
+    /// Resets a native window back to completely normal OS state:
+    /// removes HWND_TOPMOST, clears click-through & layered opacity, and optionally un-hides.
+    pub fn restore_native_window_defaults(hwnd_raw: isize, unhide: bool) {
+        if !is_valid_window(hwnd_raw) {
+            return;
+        }
+        let _ = set_priority_tier(hwnd_raw, PriorityTier::Normal);
+        let _ = set_window_click_through(hwnd_raw, false, 255);
+        let _ = set_window_opacity(hwnd_raw, 255);
+        if unhide {
+            let _ = set_window_hidden(hwnd_raw, false);
         }
     }
 
@@ -356,7 +348,6 @@ mod imp {
                 SetLayeredWindowAttributes(hwnd, COLORREF(0), opacity, LWA_ALPHA)
                     .map_err(|e| format!("Failed to set opacity: {e}"))?;
             } else {
-                // Keep WS_EX_LAYERED only if click-through is enabled, otherwise restore clean style
                 let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
                 if (ex_style & WS_EX_TRANSPARENT.0) == 0 && (ex_style & WS_EX_LAYERED.0) != 0 {
                     SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex_style & !WS_EX_LAYERED.0) as isize);
@@ -435,7 +426,7 @@ mod imp {
         }
         let hwnd = to_hwnd(hwnd_raw);
         unsafe {
-            if IsIconic(hwnd).as_bool() {
+            if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
         }
@@ -525,12 +516,9 @@ mod imp {
         if id_object != OBJID_WINDOW.0 || hwnd.0.is_null() {
             return;
         }
-        if let Some(tx) = HOOK_TX.get() {
-            let raw = from_hwnd(hwnd);
-            if event == EVENT_SYSTEM_FOREGROUND {
-                let _ = tx.send(WinHookEvent::ForegroundChanged);
-            } else if event == EVENT_OBJECT_DESTROY {
-                let _ = tx.send(WinHookEvent::WindowDestroyed(raw));
+        if event == EVENT_OBJECT_DESTROY {
+            if let Some(tx) = HOOK_TX.get() {
+                let _ = tx.send(WinHookEvent::WindowDestroyed(from_hwnd(hwnd)));
             }
         }
     }
@@ -556,15 +544,7 @@ mod imp {
         std::thread::Builder::new()
             .name("floatdeck-winevent-hook".into())
             .spawn(move || unsafe {
-                let fg_hook = SetWinEventHook(
-                    EVENT_SYSTEM_FOREGROUND,
-                    EVENT_SYSTEM_FOREGROUND,
-                    None,
-                    Some(win_event_callback),
-                    0,
-                    0,
-                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-                );
+                // Only listen for window destruction; never call cross-thread SetWindowPos on focus changes.
                 let destroy_hook = SetWinEventHook(
                     EVENT_OBJECT_DESTROY,
                     EVENT_OBJECT_DESTROY,
@@ -578,9 +558,6 @@ mod imp {
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {}
 
-                if !fg_hook.is_invalid() {
-                    let _ = UnhookWinEvent(fg_hook);
-                }
                 if !destroy_hook.is_invalid() {
                     let _ = UnhookWinEvent(destroy_hook);
                 }
@@ -602,10 +579,16 @@ mod imp {
     pub fn is_minimized(_hwnd_raw: isize) -> bool {
         false
     }
+    pub fn is_maximized(_hwnd_raw: isize) -> bool {
+        false
+    }
     pub fn get_extended_bounds(_hwnd_raw: isize) -> Result<(i32, i32, i32, i32), String> {
         Err("Only supported on Windows".into())
     }
-    pub fn enumerate_open_windows(_self_pid: u32, _managed_hwnds: &[isize]) -> Vec<OpenDesktopWindow> {
+    pub fn enumerate_open_windows(
+        _self_pid: u32,
+        _managed_hwnds: &[isize],
+    ) -> Vec<OpenDesktopWindow> {
         Vec::new()
     }
     pub fn launch_native_target(_target: &str, _args: &[String]) -> Result<Option<u32>, String> {
@@ -614,7 +597,7 @@ mod imp {
     pub fn set_priority_tier(_hwnd_raw: isize, _tier: PriorityTier) -> Result<(), String> {
         Err("Only supported on Windows".into())
     }
-    pub fn enforce_priority_stack(_overlay_hwnds: &[isize], _items: &[(isize, PriorityTier)]) {}
+    pub fn restore_native_window_defaults(_hwnd_raw: isize, _unhide: bool) {}
     pub fn is_point_on_any_monitor(_x: i32, _y: i32) -> bool {
         true
     }

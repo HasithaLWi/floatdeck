@@ -1,6 +1,6 @@
 [package]
 name = "floatdeck"
-version = "0.2.1"
+version = "0.2.2"
 description = "Lightweight floating multitasking workspace, app launcher, top-priority manager, and per-window screenshot platform"
 authors = ["HasithWLi", "Team Zentynova"]
 repository = "https://github.com/HasithaLWi/floatdeck"

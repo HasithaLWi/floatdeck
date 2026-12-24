@@ -15,7 +15,6 @@ export default defineConfig({
       input: {
         main: resolve(__dirname, "index.html"),
         sticky: resolve(__dirname, "sticky.html"),
-        floatIcon: resolve(__dirname, "float-icon.html"),
       },
     },
   },

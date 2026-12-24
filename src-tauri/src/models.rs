@@ -1,76 +1,22 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HubTab {
-    Active,
-    Launch,
-    Shots,
-}
-
-impl HubTab {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            HubTab::Active => "active",
-            HubTab::Launch => "launch",
-            HubTab::Shots => "shots",
-        }
-    }
-
-    pub fn window_label(self) -> String {
-        format!("float-icon-tab-{}", self.as_str())
-    }
-
-    pub fn title(self) -> &'static str {
-        match self {
-            HubTab::Active => "Active Windows",
-            HubTab::Launch => "App Launcher",
-            HubTab::Shots => "Screenshots",
-        }
-    }
-
-    pub fn short_label(self) -> &'static str {
-        match self {
-            HubTab::Active => "Active",
-            HubTab::Launch => "Launch",
-            HubTab::Shots => "Shots",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TabFloatIconPayload {
-    pub tab: HubTab,
-    pub label: String,
-    pub title: String,
-    pub short_label: String,
-    pub badge_count: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SavedTabIcon {
-    pub tab: HubTab,
-    pub x: Option<i32>,
-    pub y: Option<i32>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WindowRule {
-    pub priority: PriorityTier,
-    pub opacity: u8,
-}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceState {
     pub hub_x: Option<i32>,
     pub hub_y: Option<i32>,
-    pub tab_icons: Vec<SavedTabIcon>,
-    pub window_rules: HashMap<String, WindowRule>,
+}
+
+/// Crash-recovery journal record tracking native windows currently altered by FloatDeck.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveOverride {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub topmost: bool,
+    pub hidden: bool,
+    pub opacity: u8,
+    pub click_through: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +42,13 @@ pub struct AppInfo {
 pub struct QuitImpact {
     pub hidden_count: usize,
     pub ghost_count: usize,
+    pub topmost_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PriorityChangeResult {
+    pub unmaximized: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

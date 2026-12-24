@@ -13,7 +13,7 @@ pub fn builtin_launcher_items() -> Vec<LauncherItem> {
             args: vec![],
             category: "Mini-Apps".into(),
             custom: false,
-            default_priority: PriorityTier::Pinned,
+            default_priority: PriorityTier::Normal,
         },
         LauncherItem {
             id: "builtin-timer".into(),
@@ -24,7 +24,7 @@ pub fn builtin_launcher_items() -> Vec<LauncherItem> {
             args: vec![],
             category: "Mini-Apps".into(),
             custom: false,
-            default_priority: PriorityTier::High,
+            default_priority: PriorityTier::Normal,
         },
         LauncherItem {
             id: "web-devdocs".into(),
@@ -35,7 +35,7 @@ pub fn builtin_launcher_items() -> Vec<LauncherItem> {
             args: vec![],
             category: "Web Apps".into(),
             custom: false,
-            default_priority: PriorityTier::Pinned,
+            default_priority: PriorityTier::Normal,
         },
         LauncherItem {
             id: "web-excalidraw".into(),
@@ -46,7 +46,7 @@ pub fn builtin_launcher_items() -> Vec<LauncherItem> {
             args: vec![],
             category: "Web Apps".into(),
             custom: false,
-            default_priority: PriorityTier::Pinned,
+            default_priority: PriorityTier::Normal,
         },
         LauncherItem {
             id: "web-chatgpt".into(),
@@ -57,7 +57,7 @@ pub fn builtin_launcher_items() -> Vec<LauncherItem> {
             args: vec![],
             category: "Web Apps".into(),
             custom: false,
-            default_priority: PriorityTier::Pinned,
+            default_priority: PriorityTier::Normal,
         },
         LauncherItem {
             id: "web-ytmusic".into(),
@@ -79,7 +79,7 @@ pub fn builtin_launcher_items() -> Vec<LauncherItem> {
             args: vec![],
             category: "Native Apps".into(),
             custom: false,
-            default_priority: PriorityTier::Pinned,
+            default_priority: PriorityTier::Normal,
         },
         LauncherItem {
             id: "native-notepad".into(),
@@ -90,7 +90,7 @@ pub fn builtin_launcher_items() -> Vec<LauncherItem> {
             args: vec![],
             category: "Native Apps".into(),
             custom: false,
-            default_priority: PriorityTier::Pinned,
+            default_priority: PriorityTier::Normal,
         },
         LauncherItem {
             id: "native-calc".into(),
@@ -101,7 +101,7 @@ pub fn builtin_launcher_items() -> Vec<LauncherItem> {
             args: vec![],
             category: "Native Apps".into(),
             custom: false,
-            default_priority: PriorityTier::High,
+            default_priority: PriorityTier::Normal,
         },
         LauncherItem {
             id: "native-explorer".into(),
@@ -208,4 +208,43 @@ pub fn save_custom_items(path: &Path, items: &[LauncherItem]) -> Result<(), Stri
     let json = serde_json::to_string_pretty(items)
         .map_err(|e| format!("Failed to serialize custom items: {e}"))?;
     std::fs::write(path, json).map_err(|e| format!("Failed to save custom items: {e}"))
+}
+
+/// Checks whether a newly opened native window belongs to the launched executable target,
+/// preventing accidental attachment of unrelated popup windows.
+pub fn native_process_matches(target: &str, process_name: &str) -> bool {
+    let target_stem = Path::new(target.trim())
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let proc_stem = Path::new(process_name.trim())
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    if target_stem.is_empty() || proc_stem.is_empty() {
+        return false;
+    }
+    if target_stem == proc_stem || proc_stem.contains(&target_stem) {
+        return true;
+    }
+    matches!(
+        (target_stem.as_str(), proc_stem.as_str()),
+        ("wt", "windowsterminal") | ("calc", "calculatorapp") | ("calc", "applicationframehost")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_expected_native_process_names_only() {
+        assert!(native_process_matches("notepad.exe", "Notepad.exe"));
+        assert!(native_process_matches("wt.exe", "WindowsTerminal.exe"));
+        assert!(native_process_matches("calc.exe", "CalculatorApp.exe"));
+        assert!(!native_process_matches("notepad.exe", "chrome.exe"));
+    }
 }

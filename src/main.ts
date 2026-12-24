@@ -77,6 +77,11 @@ interface AppInfo {
 interface QuitImpact {
   hiddenCount: number;
   ghostCount: number;
+  topmostCount: number;
+}
+
+interface PriorityChangeResult {
+  unmaximized: boolean;
 }
 
 const currentWin = getCurrentWebviewWindow();
@@ -90,7 +95,6 @@ let managedWindows: ManagedWindow[] = [];
 let openDesktopWindows: OpenDesktopWindow[] = [];
 let launcherItems: LauncherItem[] = [];
 let screenshots: ScreenshotRecord[] = [];
-let detachedTabs = new Set<HubTab>();
 
 const bubbleView = document.getElementById("bubble-view")!;
 const hudView = document.getElementById("hud-view")!;
@@ -112,6 +116,7 @@ const footerGithubEl = document.getElementById("footer-github")!;
 const shortcutWarnEl = document.getElementById("shortcut-warn")!;
 
 let toastTimer: number | null = null;
+let refreshQueued = false;
 
 function esc(value: string): string {
   return value
@@ -128,7 +133,7 @@ function showToast(message: string, isError = false) {
   if (toastTimer !== null) window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => {
     toastBar.classList.add("hidden");
-  }, 3400);
+  }, 3600);
 }
 
 function switchTab(target: HubTab) {
@@ -161,7 +166,6 @@ async function setExpanded(expanded: boolean) {
         refreshOpenDesktop(),
         refreshLauncher(),
         refreshScreenshots(),
-        refreshTabIcons(),
       ]);
     }
   } catch (err) {
@@ -197,25 +201,9 @@ async function refreshAppInfo() {
   }
 }
 
-async function refreshTabIcons() {
-  try {
-    const tabs = await invoke<HubTab[]>("list_tab_float_icons");
-    detachedTabs = new Set(tabs);
-    document.querySelectorAll<HTMLButtonElement>("[data-float-tab]").forEach((btn) => {
-      const tab = btn.dataset.floatTab as HubTab;
-      const isDetached = detachedTabs.has(tab);
-      btn.classList.toggle("detached", isDetached);
-      btn.textContent = isDetached ? "●" : "↗";
-      btn.title = isDetached
-        ? `Dock ${tab} floating icon back`
-        : `Pop out separate floating icon for ${tab} tab`;
-    });
-  } catch (err) {
-    showToast(String(err), true);
-  }
-}
-
 async function refreshManaged() {
+  if (refreshQueued) return;
+  refreshQueued = true;
   try {
     managedWindows = await invoke<ManagedWindow[]>("list_managed_windows");
     countActiveEl.textContent = String(managedWindows.length);
@@ -223,6 +211,8 @@ async function refreshManaged() {
     renderManagedWindows();
   } catch (err) {
     showToast(String(err), true);
+  } finally {
+    refreshQueued = false;
   }
 }
 
@@ -283,7 +273,7 @@ function renderManagedWindows() {
     managedListEl.innerHTML = `
       <div class="empty-state">
         No floating windows tracked yet.<br />
-        Launch a mini-app from <b>Launch</b> or attach any open desktop window above.
+        Launch a mini-app from <b>Launch</b> or attach an open desktop window above (starts as Normal priority).
       </div>`;
     return;
   }
@@ -313,7 +303,7 @@ function renderManagedWindows() {
             <button class="mini-btn" data-action="focus" title="Bring to front">Focus</button>
             <button class="mini-btn" data-action="snap-shot" title="Take separate screenshot of this window">📷</button>
             <button class="mini-btn ${w.hiddenToBubble ? "active" : ""}" data-action="toggle-hide" title="Hide into floating bubble / Restore">${w.hiddenToBubble ? "Show" : "Hide"}</button>
-            <button class="mini-btn" data-action="detach" title="Stop tracking without closing the app">Detach</button>
+            <button class="mini-btn" data-action="detach" title="Un-pin and stop tracking without closing the app">Detach</button>
             <button class="mini-btn danger" data-action="close" title="Close the actual app window">×</button>
           </div>
         </div>
@@ -467,12 +457,13 @@ function bindEvents() {
   document.getElementById("btn-quit")?.addEventListener("click", async () => {
     try {
       const impact = await invoke<QuitImpact>("get_quit_impact");
-      const total = impact.hiddenCount + impact.ghostCount;
+      const total = impact.hiddenCount + impact.ghostCount + impact.topmostCount;
       if (total > 0) {
         const parts: string[] = [];
+        if (impact.topmostCount > 0) parts.push(`${impact.topmostCount} pinned`);
         if (impact.hiddenCount > 0) parts.push(`${impact.hiddenCount} hidden`);
         if (impact.ghostCount > 0) parts.push(`${impact.ghostCount} ghost`);
-        quitConfirmTextEl.textContent = `Restore ${parts.join(" & ")} window(s) and quit?`;
+        quitConfirmTextEl.textContent = `Reset ${parts.join(", ")} window(s) and quit?`;
         quitConfirmEl.classList.remove("hidden");
       } else {
         await invoke("quit_floatdeck");
@@ -509,24 +500,6 @@ function bindEvents() {
     });
   });
 
-  document.querySelectorAll<HTMLButtonElement>("[data-float-tab]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const tab = btn.dataset.floatTab as HubTab;
-      try {
-        if (detachedTabs.has(tab)) {
-          await invoke("remove_tab_float_icon", { tab });
-          showToast(`Docked ${tab} icon back`);
-        } else {
-          await invoke("spawn_tab_float_icon", { tab });
-          showToast(`Floated separate ${tab} icon`);
-        }
-        await refreshTabIcons();
-      } catch (err) {
-        showToast(String(err), true);
-      }
-    });
-  });
-
   document.getElementById("btn-refresh-open")?.addEventListener("click", () => {
     void refreshOpenDesktop();
   });
@@ -535,9 +508,8 @@ function bindEvents() {
     const hwnd = Number(openSelectEl.value);
     if (!hwnd) return;
     try {
-      await invoke("attach_desktop_window", { hwnd, priority: "pinned" });
-      await Promise.all([refreshManaged(), refreshOpenDesktop()]);
-      showToast("Attached window to FloatDeck");
+      await invoke("attach_desktop_window", { hwnd, priority: "normal" });
+      showToast("Attached window (Normal priority)");
     } catch (err) {
       showToast(String(err), true);
     }
@@ -546,10 +518,8 @@ function bindEvents() {
   hiddenChipsEl.addEventListener("click", async (e) => {
     const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-restore]");
     if (!btn) return;
-    const id = btn.dataset.restore!;
     try {
-      await invoke("toggle_window_hidden", { id, hidden: false });
-      await refreshManaged();
+      await invoke("toggle_window_hidden", { id: btn.dataset.restore!, hidden: false });
     } catch (err) {
       showToast(String(err), true);
     }
@@ -567,8 +537,10 @@ function bindEvents() {
     if (prioBtn) {
       const priority = prioBtn.dataset.priority as PriorityTier;
       try {
-        await invoke("set_window_priority", { id, priority });
-        await refreshManaged();
+        const res = await invoke<PriorityChangeResult>("set_window_priority", { id, priority });
+        if (res.unmaximized) {
+          showToast("Unmaximized & snapped to Card so it won't block your screen");
+        }
       } catch (err) {
         showToast(String(err), true);
       }
@@ -595,21 +567,16 @@ function bindEvents() {
         await invoke("focus_managed_window", { id });
       } else if (action === "toggle-hide") {
         await invoke("toggle_window_hidden", { id, hidden: !win.hiddenToBubble });
-        await refreshManaged();
       } else if (action === "ghost") {
         await invoke("set_window_click_through", { id, enabled: !win.clickThrough });
-        await refreshManaged();
       } else if (action === "snap-shot") {
         const shot = await invoke<ScreenshotRecord>("capture_window_screenshot", { id });
-        await refreshScreenshots();
         showToast(`Captured ${shot.fileName} (${shot.width}×${shot.height})`);
       } else if (action === "detach") {
         await invoke("untrack_or_close_window", { id, closeApp: false });
-        await Promise.all([refreshManaged(), refreshOpenDesktop()]);
-        showToast(`Detached "${win.title}" (app kept running)`);
+        showToast(`Detached & reset "${win.title}"`);
       } else if (action === "close") {
         await invoke("untrack_or_close_window", { id, closeApp: true });
-        await Promise.all([refreshManaged(), refreshOpenDesktop()]);
       }
     } catch (err) {
       showToast(String(err), true);
@@ -623,7 +590,6 @@ function bindEvents() {
     if (!card) return;
     try {
       await invoke("set_window_opacity", { id: card.dataset.id!, opacity: Number(input.value) });
-      await refreshManaged();
     } catch (err) {
       showToast(String(err), true);
     }
@@ -692,8 +658,7 @@ function bindEvents() {
     launchBtn.textContent = "...";
     try {
       await invoke("launch_item", { item });
-      await refreshManaged();
-      showToast(`Opened ${item.name} in separate floating window`);
+      showToast(`Opened ${item.name}`);
     } catch (err) {
       showToast(String(err), true);
     } finally {
@@ -725,7 +690,6 @@ function bindEvents() {
           height: shot.height,
         },
       });
-      await refreshManaged();
       showToast(`Pinned screenshot of ${shot.windowTitle}`);
     } catch (err) {
       showToast(String(err), true);
@@ -760,10 +724,6 @@ async function init() {
     void refreshScreenshots();
   });
 
-  await listen("floatdeck://tab-icons-updated", () => {
-    void refreshTabIcons();
-  });
-
   await listen<ScreenshotRecord>("floatdeck://screenshot-taken", (event) => {
     void refreshScreenshots();
     showToast(`Captured ${event.payload.windowTitle}`);
@@ -771,10 +731,6 @@ async function init() {
 
   await listen<string>("floatdeck://toast", (event) => {
     showToast(event.payload);
-  });
-
-  await listen<HubTab>("floatdeck://open-tab", (event) => {
-    switchTab(event.payload);
   });
 
   await listen<boolean>("floatdeck://hub-mode", (event) => {
@@ -785,12 +741,11 @@ async function init() {
         refreshOpenDesktop(),
         refreshLauncher(),
         refreshScreenshots(),
-        refreshTabIcons(),
       ]);
     }
   });
 
-  await Promise.all([refreshAppInfo(), refreshManaged(), refreshTabIcons()]);
+  await Promise.all([refreshAppInfo(), refreshManaged()]);
 }
 
 void init();
