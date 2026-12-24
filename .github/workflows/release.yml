@@ -25,8 +25,8 @@ jobs:
       contents: write
     runs-on: windows-latest
     env:
-      # Override any local machine target-dir config for clean CI builds.
-      CARGO_TARGET_DIR: src-tauri/target
+      # Absolute path overrides any local .cargo/config.toml target-dir without doubling `src-tauri/`.
+      CARGO_TARGET_DIR: ${{ github.workspace }}\src-tauri\target
 
     steps:
       - name: Checkout repository
